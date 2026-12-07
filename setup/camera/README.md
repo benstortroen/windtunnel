@@ -1,92 +1,99 @@
-# Wind Tunnel Camera -> YouTube Live
+# Wind Tunnel Camera
 
-Replaces the old mjpg-streamer + Cloudflare Tunnel setup. The Pi pushes one
-RTMP stream to YouTube Live regardless of how many people are watching the
-website; YouTube's CDN and player handle distribution, adaptive bitrate, and
-buffering. The website embeds the channel's current live broadcast (see
-`frontend/components/Webcam.tsx`).
+A USB webcam on the Raspberry Pi streams live to YouTube, and the website
+embeds that YouTube stream.
 
-## 1. One-time YouTube setup (in YouTube Studio)
+## How it works
 
-1. Enable live streaming for the channel if not already (Studio -> Settings ->
-   Channel -> Feature eligibility). First-time enablement can take up to ~24h.
-2. Create a live stream with a **reusable/persistent stream key**
-   (Studio -> "Go Live" -> Stream tab -> create a stream). Note down:
-   - RTMP ingest URL: `rtmp://a.rtmp.youtube.com/live2`
-   - The stream key (secret - treat like a password)
-   - The channel ID (Studio -> Settings -> Channel -> Advanced settings ->
-     "Channel ID", starts with `UC...`) - this is the public value that goes
-     in the website's `NEXT_PUBLIC_YOUTUBE_CHANNEL_ID` env var.
-3. Set visibility to **Unlisted** (recommended) or Public. Confirm "Allow
-   embedding" is on (default).
-4. As long as the broadcast is never manually "ended" in Studio, reconnecting
-   the RTMP push (e.g. after a Pi reboot) resumes the *same* broadcast/video
-   ID within YouTube's reconnection grace window - this is why the
-   channel-based embed + a long-lived systemd service work well together.
+```
+USB webcam ──► Raspberry Pi (windtunnel-5) ──► YouTube Live ──► magmac4.com
+ /dev/video0    ffmpeg, run by the              the channel's     /dashboard/closed-return
+                wt-camera-stream service        live broadcast    (frontend/components/Webcam.tsx)
+```
 
-## 2. Raspberry Pi (`windtunnel-5`) setup
+- **Pi:** `stream-camera.sh` runs ffmpeg, which reads the webcam and sends
+  720p video to YouTube using the channel's **stream key**. The systemd
+  service `wt-camera-stream` starts it on boot and restarts it if it stops.
+- **YouTube:** receives the stream and serves it to viewers, so the Pi sends
+  only one stream however many people are watching.
+- **Website:** embeds whatever the channel is currently broadcasting, using
+  the **channel ID** (`NEXT_PUBLIC_YOUTUBE_CHANNEL_ID`). The website never
+  connects to the Pi directly.
 
-1. SSH into `windtunnel-5`.
-2. Stop whatever currently runs mjpg-streamer (however it was started per the
-   TechsPassion tutorial - a systemd service or startup script) and
-   stop/disable it. Most USB webcams only allow one process to hold
-   `/dev/video0` open at a time, so mjpg-streamer and this ffmpeg pipeline
-   cannot run at the same time against the same camera.
-3. Install ffmpeg and v4l-utils:
-   ```
-   sudo apt update && sudo apt install -y ffmpeg v4l-utils
-   ```
-4. Identify the camera device and what it supports (reuse whatever
-   device/resolution mjpg-streamer was already using successfully):
-   ```
-   v4l2-ctl --list-devices
-   ffmpeg -f v4l2 -list_formats all -i /dev/video0
-   ```
-5. Check for hardware H.264 encoding (lighter on the Pi's CPU than software
-   encoding - available on Pi 3/4, not on Pi 5):
-   ```
-   ffmpeg -encoders 2>/dev/null | grep v4l2m2m
-   ```
-   If `h264_v4l2m2m` is listed, `stream-camera.sh` already uses it. Otherwise,
-   edit `stream-camera.sh` and swap the `-c:v` line for the libx264 fallback
-   described in its comments.
-6. Store the YouTube stream key outside of git, in a root-only file on the Pi:
-   ```
-   sudo tee /etc/windtunnel-camera-stream.env > /dev/null <<'EOF'
-   YOUTUBE_STREAM_KEY=paste-the-real-key-here
-   EOF
+| File | Purpose |
+|---|---|
+| `setup/camera/stream-camera.sh` | The ffmpeg command (camera, resolution, bitrate) |
+| `setup/service/wt-camera-stream.service` | Runs the script on boot |
+| `/etc/windtunnel-camera-stream.env` (on the Pi, not in git) | `YOUTUBE_STREAM_KEY=...` |
+| `frontend/components/Webcam.tsx` | The YouTube embed on the website |
+
+## Is it working?
+
+On the Pi:
+
+```sh
+systemctl status wt-camera-stream            # should say "active (running)"
+journalctl -u wt-camera-stream -n 50         # recent errors; empty = good
+```
+
+Then check **YouTube Studio → Go Live**. Stream health should show the
+stream being received.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| Service not running / keeps restarting | `journalctl -u wt-camera-stream -n 50` and match the error below. Then `sudo systemctl restart wt-camera-stream`. |
+| `No such file or directory` / `/dev/video0` | Camera unplugged or renumbered. Replug it, then run `v4l2-ctl --list-devices` and update `/dev/videoN` in `stream-camera.sh` if it changed. |
+| `Device or resource busy` | Another program is using the camera. Find it with `sudo fuser /dev/video0` and stop it. |
+| `Connection refused` / `Broken pipe` / I/O error | Pi offline or wrong stream key. Check `ping youtube.com`. If the network is fine, check the key (see below). |
+| Service runs, but YouTube shows no stream | The broadcast was ended in Studio. Click **Go Live** in YouTube Studio. |
+| YouTube is live, but the website is blank | The broadcast must be **Public** or **Unlisted** with embedding allowed. Also check that the website was built with the right channel ID (see below). |
+| Video is very dark or choppy | Turn on the room lights. In low light the camera lowers its frame rate. |
+| Pi seems unhealthy | `vcgencmd get_throttled` should be `0x0` (otherwise use a better power supply) and `vcgencmd measure_temp` should be under 80 °C. |
+
+When in doubt: `sudo reboot` the Pi. The service starts by itself.
+
+## Changing things
+
+Apply any change on the Pi with `sudo systemctl restart wt-camera-stream`.
+
+- **New stream key** (key leaked, or a different channel): copy it from
+  YouTube Studio → Go Live → Stream settings, then
+  `sudo nano /etc/windtunnel-camera-stream.env`.
+- **Different YouTube channel:** change the stream key on the Pi *and* the
+  channel ID on the website (next item).
+- **Website channel ID:** set `NEXT_PUBLIC_YOUTUBE_CHANNEL_ID=UC...` in
+  `frontend/.env` on the web server. It's in YouTube Studio → Settings →
+  Channel → Advanced settings. The value is baked in at build time, so
+  rebuild afterwards: push to `main`, or run `npm run build` and
+  `sudo systemctl restart webserver-windtunnel`.
+- **Resolution / quality:** edit `-video_size` and `-b:v` in
+  `stream-camera.sh`. Use about 2.5 Mbps for 720p. Lower these if the
+  internet upload is slow.
+- **Show the camera on other pages:** pass `showWebcam` to `<Dashboard>`, as
+  in `frontend/app/dashboard/closed-return/page.tsx`.
+- **Stop streaming:** `sudo systemctl disable --now wt-camera-stream`.
+
+## Fresh setup (new Pi)
+
+1. Install tools: `sudo apt install -y ffmpeg v4l-utils`
+2. Clone this repo to `/home/ventus/Projects/windtunnel`. If you use a
+   different user or path, edit the paths in `wt-camera-stream.service`.
+3. Save the stream key:
+   ```sh
+   echo 'YOUTUBE_STREAM_KEY=xxxx-xxxx-xxxx-xxxx-xxxx' | sudo tee /etc/windtunnel-camera-stream.env
    sudo chmod 600 /etc/windtunnel-camera-stream.env
    ```
-7. Pull this repo on the Pi (or copy `setup/camera/stream-camera.sh` and
-   `setup/service/wt-camera-stream.service` over), then edit
-   `wt-camera-stream.service` to replace `<pi-user>` with the actual username
-   and adjust `stream-camera.sh`'s device/resolution/framerate if step 4 found
-   something different from the defaults.
-8. Enable and start the service:
-   ```
+4. Install and start the service:
+   ```sh
    sudo cp setup/service/wt-camera-stream.service /etc/systemd/system/
    sudo systemctl daemon-reload
    sudo systemctl enable --now wt-camera-stream
-   sudo systemctl status wt-camera-stream
-   journalctl -u wt-camera-stream -f
    ```
-9. Confirm in YouTube Studio that the stream health shows "Good"/live, then
-   click "Go Live" the first time. After that, the service just needs to stay
-   running - Studio doesn't need to be touched again on restarts.
-10. Bandwidth starting point: 720p30 at ~2.5 Mbps video + 128 kbps audio
-    (~2.6 Mbps total) is a safe default for most home upload connections;
-    YouTube recommends roughly 1.5x that in actual upload headroom. If the
-    home connection's upload is constrained, drop resolution/bitrate rather
-    than framerate.
-11. Cleanup (recommended, optional): once the YouTube pipeline is confirmed
-    working, remove/narrow the Cloudflare Tunnel's public ingress rule for
-    `cam.magmac4.com` - the website no longer needs the camera reachable from
-    the public internet directly.
+5. In YouTube Studio, click **Go Live** once. Leave the broadcast running;
+   don't end it, or the website will lose the stream.
 
-## 3. Website side
-
-Set `NEXT_PUBLIC_YOUTUBE_CHANNEL_ID` wherever `DB_HOST` etc. already live - the
-gitignored `frontend/.env` on the home server - since Next.js inlines
-`NEXT_PUBLIC_*` vars at `next build` time. Then redeploy as normal (push to
-`main`).
-
+The script uses the Pi 4's hardware video encoder (about 30% of one CPU
+core). On a Pi 5, which has no hardware encoder, use the `libx264` line in
+the comments of `stream-camera.sh` instead.
