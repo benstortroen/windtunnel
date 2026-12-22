@@ -2,8 +2,8 @@ import Card from "./Card";
 import Button from "./Button";
 import Gauge from "./Gauge";
 import InfoTooltip from "./InfoTooltip";
-import {ComponentType} from "react";
 import {useState} from "react";
+import { isStale, timeAgo } from "@/lib/freshness";
 
 
 type Unit = {
@@ -14,17 +14,22 @@ type Unit = {
 
 type GaugeCardProps = {
     title: string;
-    value: number;
-    ts: string;
+    value: number | null;
+    ts: string | null;
     units?: Unit[]; // some metrics do not have units (RPM)
+    loading: boolean;
+    now: number;
 }
 
-export default function GaugeCard({ title, value, ts, units}: GaugeCardProps) {
+export default function GaugeCard({ title, value, ts, units, loading, now}: GaugeCardProps) {
     // calculate value based on selected unit
     const [unitIndex, setUnitIndex] = useState(0);
     const activeUnit = units?.[unitIndex];
     const decimals = activeUnit ? activeUnit.decimalPlaces : 0;
-    const displayValue = activeUnit ? activeUnit.convert(value) : value;
+
+    // never show an old or missing reading as if it were live
+    const hasData = value !== null && !isStale(ts, now);
+    const displayValue = !hasData ? 0 : activeUnit ? activeUnit.convert(value) : value;
 
     return (
         <Card className="flex-1 flex items-center flex-col lg:flex-row justify-between">
@@ -42,17 +47,24 @@ export default function GaugeCard({ title, value, ts, units}: GaugeCardProps) {
                     }
                 </div>
                 {/* Value Display and Info Hover*/}
-                <div className="flex flex-row gap-2">
-                    {/* Value */}
-                    <p className="text-4xl text-center lg:text-left text-foreground md:text-6xl font-bold">
-                        {/* if value is a decimal then truncate it */}
-                        {displayValue % 1 == 0 ? displayValue : displayValue.toFixed(decimals)}
-                    </p>
-                    {/* Info Hover */}
-                    <InfoTooltip ts={ts}/>
-                </div>
+                {hasData ? (
+                    <div className="flex flex-row gap-2">
+                        {/* Value */}
+                        <p className="text-4xl text-center lg:text-left text-foreground md:text-6xl font-bold">
+                            {/* if value is a decimal then truncate it */}
+                            {displayValue % 1 == 0 ? displayValue : displayValue.toFixed(decimals)}
+                        </p>
+                        {/* Info Hover */}
+                        <InfoTooltip ts={ts ?? ""}/>
+                    </div>
+                ) : (
+                    <div className="text-center lg:text-left">
+                        <p className="text-3xl md:text-4xl text-title font-bold">{loading ? "Loading" : "No data"}</p>
+                        {!loading && ts && <p className="text-sm text-title">Last reading {timeAgo(ts, now)}</p>}
+                    </div>
+                )}
             </div>
-            <div className="pt-4 md:pt-0">
+            <div className={`pt-4 md:pt-0 ${hasData ? "" : "opacity-30"}`}>
                 <Gauge value={displayValue} activeUnit={activeUnit} />
             </div>
         </Card>

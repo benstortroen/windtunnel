@@ -6,6 +6,7 @@
 
 import psycopg2                 # PostgreSQL
 from psycopg2 import sql        # PostgreSQL
+import queue                    # hands sensor edges to the main loop
 import time                     # sleep
 import sys                      # exit early
 import os                       # .env
@@ -15,40 +16,66 @@ from gpiozero import DigitalInputDevice # IR sensor
 # ==============================================================================
 # Helper Functions
 
+# Called by gpiozero each time the IR sensor sees the reflective mark (rising edge)
+# Edges closer together than the RPM limit allows are the IR reading bouncing, so skip them
+def record_edge():
+    global last_edge_ts
+    ts = time.monotonic_ns()
+    if ts - last_edge_ts >= MIN_ROTATION_NS:
+        last_edge_ts = ts
+        edges.put(ts)
+
+# Wait for the next rising edge without using the CPU
+# Returns its timestamp, or None if the deadline passes first
+def wait_for_edge(deadline_ns):
+    remaining_s = (deadline_ns - time.monotonic_ns()) / NANO_TO_SECONDS
+    if remaining_s <= 0:
+        return None
+    try:
+        return edges.get(timeout=remaining_s)
+    except queue.Empty:
+        return None
+
+# Calculate rpm by timing one full rotation
 def get_rpm() -> int:
-    # Time since measurement attempt started
-    # Used exclusively for timeout checking
-    function_ts = time.time_ns()
+    deadline_ns = time.monotonic_ns() + TIMEOUT * NANO_TO_SECONDS
 
-    def has_timeout() -> bool:
-        return (time.time_ns() - function_ts) > (TIMEOUT * NANO_TO_SECONDS)
+    # Throw away edges that arrived while we were busy (e.g. inserting to the database)
+    while not edges.empty():
+        edges.get_nowait()
 
-    def block_until_rising_edge() -> bool:
-        while ir_sensor.is_active:
-            if has_timeout(): return False
-        while not ir_sensor.is_active:
-            if has_timeout(): return False
+    start_ts = wait_for_edge(deadline_ns)
+    if start_ts is None:
+        return 0 # Timeout
+
+    end_ts = wait_for_edge(deadline_ns)
+    if end_ts is None:
+        return 0 # Timeout
+
+    return int(60 * NANO_TO_SECONDS / (end_ts - start_ts))
+
+# Decide whether to trust a reading
+# A sudden jump (above 500 from a stop, or more than 3x the last reading) could be
+# noise, so only believe it once several readings in a row agree. This lets the
+# script start up while the motor is already spinning fast.
+def is_believable(rpm) -> bool:
+    global jump_rpm, jump_count
+
+    jump_limit = 3 * last_rpm if last_rpm > 0 else 500
+    if rpm <= jump_limit:
+        jump_count = 0
         return True
 
+    if jump_count > 0 and abs(rpm - jump_rpm) <= 0.2 * jump_rpm:
+        jump_count += 1
+    else:
+        jump_count = 1
+    jump_rpm = rpm
 
-    # Calculate rpm by measuring start and end rotation timestamps
-    if not block_until_rising_edge():
-        return 0  # Timeout
-    start_ts = time.time_ns()
-    time.sleep(0.001) # PREVENTS EXTREMELY HUGE NUMBERS
-    if not block_until_rising_edge():
-        return 0 # Timeout
-    end_ts = time.time_ns()
-    elapsed_ns = end_ts - start_ts
-    rpm = NANO_TO_SECONDS / (elapsed_ns) * 60
-    print("=========================================================")
-    print(f"Elapsed Nanoseconds: {elapsed_ns}")
-
-    # Raise error if rpm exceeds limit (aka IR reading bounced back)
-    if rpm > RPM_LIMIT:
-        raise Exception(f"\nRPM limit of {RPM_LIMIT} exceeded: {rpm}")
-
-    return int(rpm)
+    if jump_count >= JUMP_CONFIRMATIONS:
+        jump_count = 0
+        return True
+    return False
 
 def insert_db(rpm):
     # Declare which wind tunnel table to insert into (depends on .env file)
@@ -101,10 +128,18 @@ except Exception as error:
 IR_PIN = 17
 NANO_TO_SECONDS = 1000000000
 RPM_LIMIT = 2500
+MIN_ROTATION_NS = 60 * NANO_TO_SECONDS // RPM_LIMIT # shortest possible rotation
 TIMEOUT = 5
+JUMP_CONFIRMATIONS = 3  # matching readings needed before a sudden jump is believed
+
+edges = queue.SimpleQueue() # timestamps of rising edges, filled by record_edge
+last_edge_ts = 0            # most recent edge that was kept
 
 # TODO: Send error when this pin is not receiving anything
-ir_sensor = DigitalInputDevice(IR_PIN, pull_up=True, bounce_time=0.005)
+# No bounce_time: it would drop marks that pass the sensor in under 5 ms.
+# record_edge skips bounces instead.
+ir_sensor = DigitalInputDevice(IR_PIN, pull_up=True)
+ir_sensor.when_activated = record_edge
 
 # ==============================================================================
 # Main Loop 
@@ -112,6 +147,8 @@ ir_sensor = DigitalInputDevice(IR_PIN, pull_up=True, bounce_time=0.005)
 INSERT_DELAY = 1      # seconds to delay inserts
 last_insert_ts = 0      # last insert timestamp
 last_rpm = 0
+jump_rpm = 0            # most recent reading that looked like a sudden jump
+jump_count = 0          # how many of those in a row have agreed
 
 try:
     while True:
@@ -119,8 +156,9 @@ try:
             rpm = get_rpm() # Receive RPM from Raspberry Pi
 
             # accept rpm only if its not bogus
-            if ((last_rpm == 0 and rpm > 500) or (rpm > 3*last_rpm and last_rpm > 0)):
-                raise Exception("RPM exceeds previous measurement")
+            if not is_believable(rpm):
+                print(f"Ignoring sudden jump from {last_rpm} to {rpm} rpm until it repeats")
+                continue
 
             last_rpm = rpm
 

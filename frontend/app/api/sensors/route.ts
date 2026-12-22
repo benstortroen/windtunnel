@@ -1,16 +1,17 @@
 import pool from "@/lib/db";
 
+// null means there is no reading (query failed or table is empty)
 interface SensorData {
-  rpm: number;
-  rpm_ts: string;
-  airSpeed: number;
-  airSpeed_ts: string;
-  temp: number;
-  temp_ts: string;
-  pressure: number;
-  pressure_ts: string;
-  status: string;
-  status_ts: string;
+  rpm: number | null;
+  rpm_ts: string | null;
+  airSpeed: number | null;
+  airSpeed_ts: string | null;
+  temp: number | null;
+  temp_ts: string | null;
+  pressure: number | null;
+  pressure_ts: string | null;
+  status: string | null;
+  status_ts: string | null;
 }
 
 // latest-reading query for each sensor table
@@ -31,18 +32,19 @@ export async function GET(request: Request) {
         return Response.json({ error: "Invalid prefix" }, { status: 400 });
     }
 
-    // zeros / "Off" are the fallback for any sensor whose query fails
+    // a sensor whose query fails stays null, so the page can say "No data"
+    // instead of showing a zero that looks like a real reading
     const data: SensorData = {
-        rpm: 0,
-        rpm_ts: "",
-        airSpeed: 0,
-        airSpeed_ts: "",
-        temp: 0,
-        temp_ts: "",
-        pressure: 0,
-        pressure_ts: "",
-        status: "Off",
-        status_ts: "",
+        rpm: null,
+        rpm_ts: null,
+        airSpeed: null,
+        airSpeed_ts: null,
+        temp: null,
+        temp_ts: null,
+        pressure: null,
+        pressure_ts: null,
+        status: null,
+        status_ts: null,
     };
 
     // run all queries in parallel
